@@ -86,6 +86,9 @@ def efectivos(pid):
     return out
 TOTAL = max(c["inicio"] + c["duracion"] for c in P["clips"])
 T0, T1 = args.desde, min(args.hasta or TOTAL, TOTAL)
+def fotogramas(a, b):
+    """Fotogramas entre los tiempos a y b del montaje, contados en la rejilla absoluta (no se acumula redondeo)."""
+    return round(b * FPS) - round(a * FPS)
 tipo = lambda c: CAT.get(c.get("medio") or "", {}).get("tipo") or ("texto" if not c.get("medio") else None)
 def visible_texto(c):
     t = c.get("texto") or ""
@@ -98,8 +101,9 @@ def tramo_base(i, c, a, b):
     """Un trozo de la pista base de a a b (tiempo del montaje) como vídeo sin audio."""
     sal = TRABAJO / f"base_{i:04d}.mp4"
     d = b - a
+    nf = fotogramas(a, b)    # fotogramas exactos de la rejilla del montaje: así los trozos no acumulan desfase
     if c is None or c.get("oculto") or tipo(c) in (None, "audio", "texto"):
-        ff(["-f", "lavfi", "-i", f"color=black:s={W}x{H}:r={FPS}:d={d:.4f}"] + VCOMUN + ["-t", f"{d:.4f}", str(sal)])
+        ff(["-f", "lavfi", "-i", f"color=black:s={W}x{H}:r={FPS}:d={d + 1:.4f}"] + VCOMUN + ["-frames:v", str(nf), str(sal)])
         return sal
     src = CAT[c["medio"]]["ruta"]
     if tipo(c) == "foto":
@@ -110,7 +114,7 @@ def tramo_base(i, c, a, b):
         im = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
         im = ImageOps.fit(im, (cw, ch), Image.LANCZOS) if ENCUADRE else ImageOps.contain(im, (cw, ch), Image.LANCZOS)
         lienzo = Image.new("RGB", (cw, ch)); lienzo.paste(im, ((cw - im.width) // 2, (ch - im.height) // 2))
-        n = max(1, round(d * FPS)); off = (a - c["inicio"]) * FPS; tot = max(1e-6, c["duracion"] * FPS)
+        n = nf; off = (a - c["inicio"]) * FPS; tot = max(1e-6, c["duracion"] * FPS)
         p = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                               "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-vf", "setsar=1"] + VCOMUN + ["-frames:v", str(n), str(sal)],
                              stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -124,11 +128,12 @@ def tramo_base(i, c, a, b):
         return sal
     ent = (c.get("entrada") or 0) + (a - c["inicio"])
     dx = c.get("desplaza_x") or 0
-    vf = ajuste + (f",crop=iw:ih:{-dx}*iw:0,pad={W}:{H}:{dx}*{W}:0" if False else "") + f",setsar=1,fps={FPS}"
+    vf = ajuste + f",setsar=1,fps={FPS}"
     if dx:   # desplazamiento horizontal: se corre la imagen y entra negro por el otro lado
         vf = ajuste + f",pad={2 * W}:{H}:{W // 2}:0,crop={W}:{H}:{W // 2}-({dx})*{W}:0,setsar=1,fps={FPS}"
+    vf += ",tpad=stop_mode=clone:stop_duration=2"   # si el original se queda corto, repite su último fotograma
     ea, fh = a_sdr(c)
-    ff(ea + ["-ss", f"{ent:.4f}", "-t", f"{d + 0.5:.4f}", "-i", src, "-vf", fh + vf, "-an"] + VCOMUN + ["-t", f"{d:.4f}", str(sal)])
+    ff(ea + ["-ss", f"{ent:.4f}", "-t", f"{d + 0.5:.4f}", "-i", src, "-vf", fh + vf, "-an"] + VCOMUN + ["-frames:v", str(nf), str(sal)])
     return sal
 
 def pasada_base():
@@ -139,6 +144,7 @@ def pasada_base():
         if a - t > 1 / FPS / 2: trozos.append((None, t, a))
         trozos.append((c, a, b)); t = b
     if T1 - t > 1 / FPS / 2: trozos.append((None, t, T1))
+    trozos = [x for x in trozos if fotogramas(x[1], x[2]) > 0]
     print(f"[1/3] imagen base: {len(trozos)} trozos", flush=True)
     hechos = [0]
     def uno(x):
@@ -239,21 +245,26 @@ def pasada_capas():
     for i, (a, b) in enumerate(tramos):
         sal = TRABAJO / f"capas_{i:03d}.mp4"
         dentro = [(k, c) for k, c in lista_capas if c["_fin"] > a and c["inicio"] < b]
-        argv = ["-ss", f"{a - T0:.4f}", "-t", f"{b - a:.4f}", "-i", str(TRABAJO / "base.mp4")]
-        filtros, ult = [], "[0:v]"
+        nf = fotogramas(a, b)
+        # la base tiene sus fotogramas en la rejilla exacta: se entra un cuarto de fotograma antes y se toman nf fotogramas
+        argv = ["-ss", f"{max(0, (round(a * FPS) - round(T0 * FPS) - 0.25) / FPS):.5f}", "-i", str(TRABAJO / "base.mp4")]
+        # tiempos de la base a la rejilla exacta (el codificador los deja corridos una fracción y el overlay soltaba
+        # el último fotograma de cada capa); cada capa lleva un fotograma de reserva que el enable recorta
+        filtros, ult = [f"[0:v]setpts=N/{FPS}/TB[b0]"], "[b0]"
         for j, (k, c) in enumerate(dentro, start=1):
             ca, cb = max(c["inicio"], a), min(c["_fin"], b)
             off = ca - a
+            sf, ef = fotogramas(a, ca), fotogramas(a, cb)   # primer y último (excluido) fotograma de la capa, en el tramo
             if k == "medio":
                 ent = (c.get("entrada") or 0) + (ca - c["inicio"])
                 src = CAT[c["medio"]]["ruta"]
                 if tipo(c) == "foto":
-                    argv += ["-loop", "1", "-t", f"{cb - ca:.4f}", "-i", src]
+                    argv += ["-loop", "1", "-t", f"{cb - ca + 0.2:.4f}", "-i", src]
                 else:
                     ea, fh = a_sdr(c)
-                    argv += ea + ["-ss", f"{ent:.4f}", "-t", f"{cb - ca:.4f}", "-i", src]
+                    argv += ea + ["-ss", f"{ent:.4f}", "-t", f"{cb - ca + 0.2:.4f}", "-i", src]
                 fh = a_sdr(c)[1] if tipo(c) == "video" else ""
-                filtros.append(f"[{j}:v]{fh}{ajuste.replace('black', 'black@0') if tipo(c) == 'animacion' else ajuste},format=rgba,fps={FPS},setpts=PTS-STARTPTS,tpad=start_duration={off:.4f}:color=black@0[c{j}]")
+                filtros.append(f"[{j}:v]{fh}{ajuste.replace('black', 'black@0') if tipo(c) == 'animacion' else ajuste},format=rgba,fps={FPS},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={ef - sf + 1},tpad=start={sf}:color=black@0[c{j}]")
                 xy = f"x={(c.get('desplaza_x') or 0) * W:.1f}:y=0"
             else:
                 png, x, y = pngs[c["id"]]
@@ -269,13 +280,13 @@ def pasada_capas():
                     xy = f"x={x}:y='{y}-{cq(6):.1f}*pow(1-min(1,max(0,(t-({ini_rel:.4f}))/0.5)),3)'"
                 else:
                     xy = f"x={x}:y={y}"
-            filtros.append(f"{ult}[c{j}]overlay={xy}:eof_action=pass:enable='between(t,{off:.4f},{off + cb - ca:.4f})'[v{j}]")
+            filtros.append(f"{ult}[c{j}]overlay={xy}:eof_action=pass:enable='between(t,{(sf - 0.5) / FPS:.5f},{(ef - 0.5) / FPS:.5f})'[v{j}]")
             ult = f"[v{j}]"
         if filtros:
             argv += ["-filter_complex", ";".join(filtros), "-map", ult]
         else:
             argv += ["-map", "0:v"]
-        ff(argv + ["-an"] + VCOMUN + ["-t", f"{b - a:.4f}", str(sal)])
+        ff(argv + ["-an"] + VCOMUN + ["-frames:v", str(nf), str(sal)])
         res.append(sal)
         print(f"   tramo {i + 1}/{len(tramos)} ({len(dentro)} capas)", flush=True)
     lista = TRABAJO / "capas.txt"
